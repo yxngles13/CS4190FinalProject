@@ -1,1 +1,53 @@
 /data/home/joudi/Documents/luad_tiles_png_256
+========================================================================
+HOW TO EXIT & RE-ENTER THE LAB GPU SERVER (VS CODE & TERMINAL)
+Server: cs-Precision-7920-Tower (134.71.68.219)
+========================================================================
+
+BEFORE RECONNECTING:
+- Make sure you are on campus Wi-Fi (eduroam) OR connected to the CPP VPN.
+
+------------------------------------------------------------------------
+1. HOW TO EXIT (DISCONNECT)
+------------------------------------------------------------------------
+In VS Code Remote-SSH:
+  Option A: Just close the VS Code window (or press Ctrl+W / Cmd+W).
+  Option B: Click the blue/green "SSH: 134.71.68.219" box in the very
+            bottom-left corner -> click "Close Remote Connection".
+
+In a standalone Terminal / PowerShell SSH window:
+  Type: exit
+  (or press Ctrl + D)
+  You will see "Connection to 134.71.68.219 closed."
+
+NOTE: Disconnecting stops any script running normally in the terminal.
+      If you have a long training run, start it with nohup first:
+      nohup python3 train.py > train.log 2>&1 &
+
+------------------------------------------------------------------------
+2. HOW TO RE-ENTER (RECONNECT)
+------------------------------------------------------------------------
+In VS Code (Windows & Mac):
+  1. Open VS Code.
+  2. Click the blue/green "><" icon in the very bottom-left corner
+     (or press Ctrl+Shift+P on Windows / Cmd+Shift+P on Mac and type:
+     "Remote-SSH: Connect to Host...").
+  3. Select "134.71.68.219" from the list.
+  4. Enter your password when prompted and press Enter.
+  5. Verify: The bottom-left corner says "SSH: 134.71.68.219" and your
+     project folder loads in the Explorer sidebar.
+  6. Open the server terminal: press Ctrl + ` (backtick).
+
+In Windows PowerShell or Mac Terminal (if not using VS Code):
+  1. Run: ssh mnhawara@134.71.68.219
+     (replace mnhawara with your own username if different)
+  2. Enter your password and press Enter.
+  3. Go to your repo folder: cd ~/your-repo-name
+
+------------------------------------------------------------------------
+3. IF VS CODE GETS STUCK CONNECTING
+------------------------------------------------------------------------
+  1. Press Ctrl+Shift+P (Windows) or Cmd+Shift+P (Mac).
+  2. Run: Remote-SSH: Kill VS Code Server on Host...
+  3. Select 134.71.68.219, then connect again normally.
+========================================================================
