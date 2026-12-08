@@ -34,3 +34,7 @@ models/*
 .env
 *.pem
 .streamlit/secrets.toml
+
+# Hugging Model Folders
+features/*
+results/*
