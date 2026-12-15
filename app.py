@@ -5,13 +5,64 @@ from io import BytesIO
 from PIL import Image, UnidentifiedImageError
 import streamlit as st
 
+from pathlib import Path
+import joblib
+
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "risk2yr_pipeline.joblib"
+
+# Cache the fitted classifier so Streamlit reruns don't reload the artifact.
+@st.cache_resource
+def load_classifier():
+    return joblib.load(MODEL_PATH)
+
+
+# Cache UNI2-h and reuse the feature-extraction notebook's model settings.
+@st.cache_resource
+def load_uni2_encoder():
+    import timm
+    import torch
+    from timm.data import resolve_data_config
+    from timm.data.transforms_factory import create_transform
+
+    # UNI2-h model settings from the feature-extraction notebook.
+    timm_kwargs = {
+        "img_size": 224,
+        "patch_size": 14,
+        "depth": 24,
+        "num_heads": 24,
+        "init_values": 1e-5,
+        "embed_dim": 1536,
+        "mlp_ratio": 2.66667 * 2,
+        "num_classes": 0,
+        "no_embed_class": True,
+        "mlp_layer": timm.layers.SwiGLUPacked,
+        "act_layer": torch.nn.SiLU,
+        "reg_tokens": 8,
+        "dynamic_img_size": True,
+    }
+    # Load the pretrained UNI2-h encoder
+    encoder = timm.create_model(
+        "hf-hub:MahmoodLab/UNI2-h",
+        pretrained=True,
+        **timm_kwargs,
+    )
+    # Create the matching image transform for the encoder.
+    transform = create_transform(
+        **resolve_data_config(encoder.pretrained_cfg, model=encoder)
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    encoder.eval().to(device)
+    # Return the encoder, matching image transform, and device for inference.
+    return encoder, transform, device
+
+
 st.set_page_config(page_title="CS4190 Final Project")
 st.title("CS4190 Final Project")
-st.caption("Local pathology tile upload prototype")
+st.caption("Local pathology tile prediction prototype")
 
 st.write(
-    "Upload image tiles from a single slide to preview them. "
-    "This prototype does not run a model or produce predictions yet."
+    "Upload image tiles from a single slide to preview them and estimate "
+    "the slide's two-year risk with the trained model."
 )
 
 uploaded_files = st.file_uploader(
@@ -108,9 +159,62 @@ for index, uploaded_file in enumerate(page_files):
         width="stretch",
     )
 
-# TODO: Load the selected artifact from models/ and call its src inference
-# pipeline on all valid_files using the model's training-time preprocessing.
-# Display the resulting slide-level risk_2yr prediction here.
-st.info(
-    "Model inference is not configured yet. No prediction has been made."
-)
+if st.button("Predict slide risk", type="primary"):
+    if not MODEL_PATH.is_file():
+        st.error(
+            f"Trained classifier not found at {MODEL_PATH}. "
+            "Run model1_baseline.py to train and save it first."
+        )
+    else:
+        import torch
+
+        with st.spinner("Loading models and extracting tile features..."):
+            encoder, transform, device = load_uni2_encoder()
+            classifier = load_classifier()
+
+            batch_size = 32
+            tile_features = []
+            tissue_flags = []
+
+            for start in range(0, len(valid_files), batch_size):
+                batch_files = valid_files[start : start + batch_size]
+                batch_tensors = []
+
+                for uploaded_file in batch_files:
+                    with Image.open(BytesIO(uploaded_file.getvalue())) as image:
+                        rgb_image = image.convert("RGB")
+                        is_tissue = (
+                            np.asarray(rgb_image, dtype=np.float32) / 255.0
+                        ).mean() <= 0.90
+                        tissue_flags.append(is_tissue)
+                        batch_tensors.append(transform(rgb_image))
+
+                batch = torch.stack(batch_tensors).to(device)
+                with torch.inference_mode():
+                    tile_features.append(
+                        encoder(batch).float().cpu()
+                    )
+
+            all_features = torch.cat(tile_features, dim=0)
+            tissue_mask = torch.tensor(tissue_flags, dtype=torch.bool)
+            if not tissue_mask.any():
+                st.warning(
+                    "No tissue tiles were detected; averaging features from all tiles."
+                )
+                tissue_mask = torch.ones_like(tissue_mask)
+
+            slide_features = (
+                all_features[tissue_mask]
+                .mean(dim=0)
+                .numpy()
+                .reshape(1, -1)
+            )
+            risk_probability = classifier.predict_proba(slide_features)[0, 1]
+
+        st.metric(
+            "Predicted probability of risk_2yr = 1",
+            f"{risk_probability:.1%}",
+        )
+        st.caption(
+            "Demo prediction only; not for clinical use."
+        )
