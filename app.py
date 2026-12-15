@@ -108,6 +108,9 @@ for index, uploaded_file in enumerate(page_files):
         width="stretch",
     )
 
+# TODO: Load the selected artifact from models/ and call its src inference
+# pipeline on all valid_files using the model's training-time preprocessing.
+# Display the resulting slide-level risk_2yr prediction here.
 st.info(
     "Model inference is not configured yet. No prediction has been made."
 )
