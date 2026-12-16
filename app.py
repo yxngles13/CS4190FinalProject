@@ -1,18 +1,23 @@
-import cv2
-import numpy as np
+import logging
+from hashlib import sha256
 from io import BytesIO
-
-from PIL import Image, UnidentifiedImageError
-import streamlit as st
-
 from pathlib import Path
+
 import joblib
+import numpy as np
+import streamlit as st
+from PIL import Image, UnidentifiedImageError
+
+from src.results_dashboard import (
+    render_exploratory_clustering,
+    render_overview,
+    render_supervised_comparison,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 BASELINE_MODEL_PATH = PROJECT_ROOT / "models" / "risk2yr_pipeline.joblib"
 RESNET_MODEL_PATH = PROJECT_ROOT / "models" / "model2_resnet_logreg.joblib"
-# Model 3 placeholder: set this to the artifact filename once the model is saved.
-# MODEL3_MODEL_PATH = PROJECT_ROOT / "models" / "model3_pipeline.joblib"
+LOGGER = logging.getLogger(__name__)
 
 
 # Cache fitted classifiers so Streamlit reruns don't reload their artifacts.
@@ -82,7 +87,7 @@ def load_resnet_encoder():
     return encoder, transform, device
 
 
-def predict_slide_probability(tile_images, tissue_mask, encoder, transform, device, classifier):
+def predict_slide_score(tile_images, tissue_mask, encoder, transform, device, classifier):
     import torch
 
     tile_features = []
@@ -97,186 +102,170 @@ def predict_slide_probability(tile_images, tissue_mask, encoder, transform, devi
     slide_features = (
         all_features[tissue_mask].mean(dim=0).numpy().reshape(1, -1)
     )
-    return classifier.predict_proba(slide_features)[0, 1]
+    return float(classifier.predict_proba(slide_features)[0, 1])
 
 
-st.set_page_config(page_title="CS4190 Final Project")
-st.title("CS4190 Final Project")
-st.caption("Pathology tile model-comparison prototype")
+def decode_patch(uploaded_file):
+    with Image.open(BytesIO(uploaded_file.getvalue())) as image:
+        return image.convert("RGB")
 
-st.write(
-    "Upload image tiles from one slide to preview them and compare the "
-    "two-year risk estimates from the UNI2-h baseline and ResNet50 models."
-)
 
-uploaded_files = st.file_uploader(
-    "Upload tiles for one slide",
-    type=["jpg", "jpeg", "png"],
-    accept_multiple_files=True,
-    help="Select JPG or PNG tiles that all belong to the same slide.",
-)
+def render_patch_previews(valid_files):
+    page_size = 6
+    page_count = (len(valid_files) + page_size - 1) // page_size
+    page_key = "patch_preview_page"
+    page_index = min(st.session_state.get(page_key, 0), page_count - 1)
 
-if not uploaded_files:
-    st.info("Upload one or more slide tiles to get started.")
-    st.stop()
+    if page_count > 1:
+        first_visible_page = max(0, min(page_index - 1, page_count - 3))
+        visible_pages = range(first_visible_page, min(page_count, first_visible_page + 3))
+        pagination = st.columns(len(visible_pages) + 2)
 
-valid_files = []
-invalid_files = []
-
-for uploaded_file in uploaded_files:
-    try:
-        with Image.open(BytesIO(uploaded_file.getvalue())) as image:
-            image.load()
-    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
-        invalid_files.append(uploaded_file.name)
-        continue
-
-    valid_files.append(uploaded_file)
-
-if invalid_files:
-    st.warning(
-        f"{len(invalid_files)} file(s) could not be decoded as images and were excluded."
-    )
-    st.write(", ".join(invalid_files))
-
-if not valid_files:
-    st.error("No valid image tiles were uploaded.")
-    st.stop()
-
-st.success(f"Ready to preview {len(valid_files)} valid tile(s).")
-st.caption("Images are processed for preview only; this app does not save them to disk.")
-
-page_size = 6
-page_count = (len(valid_files) + page_size - 1) // page_size
-page_state_key = "tile_preview_page"
-
-if page_count > 1:
-    page_index = min(st.session_state.get(page_state_key, 0), page_count - 1)
-    st.session_state[page_state_key] = page_index
-    first_visible_page = max(0, min(page_index - 1, page_count - 3))
-    visible_pages = range(first_visible_page, min(page_count, first_visible_page + 3))
-    pagination_columns = st.columns([1, *([1] * len(visible_pages)), 1])
-
-    if pagination_columns[0].button(
-        "<",
-        disabled=page_index == 0,
-        key="previous_tile_page",
-        help="Previous page",
-    ):
-        st.session_state[page_state_key] = page_index - 1
-        st.rerun()
-
-    for column, visible_page in zip(pagination_columns[1:-1], visible_pages):
-        if column.button(
-            str(visible_page + 1),
-            type="primary" if visible_page == page_index else "secondary",
-            key=f"tile_page_{visible_page}",
+        if pagination[0].button(
+            "<", disabled=page_index == 0, key="previous_patch_page", help="Previous page"
         ):
-            st.session_state[page_state_key] = visible_page
+            st.session_state[page_key] = page_index - 1
             st.rerun()
 
-    if pagination_columns[-1].button(
-        ">",
-        disabled=page_index == page_count - 1,
-        key="next_tile_page",
-        help="Next page",
+        for column, page in zip(pagination[1:-1], visible_pages):
+            if column.button(
+                str(page + 1), type="primary" if page == page_index else "secondary",
+                key=f"patch_page_{page}",
+            ):
+                st.session_state[page_key] = page
+                st.rerun()
+
+        if pagination[-1].button(
+            ">", disabled=page_index == page_count - 1, key="next_patch_page", help="Next page"
+        ):
+            st.session_state[page_key] = page_index + 1
+            st.rerun()
+
+    start = page_index * page_size
+    page_files = valid_files[start : start + page_size]
+    st.caption(f"Showing patches {start + 1}–{start + len(page_files)} of {len(valid_files)}.")
+    columns = st.columns(3)
+    for index, uploaded_file in enumerate(page_files):
+        columns[index % len(columns)].image(
+            decode_patch(uploaded_file), caption=uploaded_file.name, width="stretch"
+        )
+
+
+def score_uploaded_slide(valid_files):
+    import torch
+
+    images = [decode_patch(uploaded_file) for uploaded_file in valid_files]
+    tissue_mask = torch.tensor([
+        (np.asarray(image, dtype=np.float32) / 255.0).mean() <= 0.90 for image in images
+    ], dtype=torch.bool)
+    used_all_patches = not bool(tissue_mask.any())
+    if used_all_patches:
+        tissue_mask = torch.ones_like(tissue_mask)
+
+    scores = {}
+    for name, load_encoder, classifier_path in (
+        ("UNI2-h", load_uni2_encoder, BASELINE_MODEL_PATH),
+        ("ResNet50", load_resnet_encoder, RESNET_MODEL_PATH),
     ):
-        st.session_state[page_state_key] = page_index + 1
-        st.rerun()
-else:
-    page_index = 0
+        classifier = load_classifier(str(classifier_path))
+        encoder, transform, device = load_encoder()
+        scores[name] = predict_slide_score(
+            images, tissue_mask, encoder, transform, device, classifier
+        )
+    return scores, used_all_patches
 
-first_tile = page_index * page_size
-page_files = valid_files[first_tile : first_tile + page_size]
-st.caption(
-    f"Showing tiles {first_tile + 1}-{first_tile + len(page_files)} of {len(valid_files)}."
-)
 
-columns = st.columns(3)
-for index, uploaded_file in enumerate(page_files):
-    with Image.open(BytesIO(uploaded_file.getvalue())) as image:
-        image.load()
-        preview = image.convert("RGB")
-    columns[index % len(columns)].image(
-        preview,
-        caption=uploaded_file.name,
-        width="stretch",
+def render_try_models():
+    st.header("Try the models")
+    st.write(
+        "Upload JPG, JPEG, or PNG patches from **one slide only**. The app cannot verify "
+        "that every patch belongs to the same slide. A small subset of patches may not "
+        "represent the entire slide."
+    )
+    st.caption(
+        "Outputs are model scores from `predict_proba`, shown on a percentage scale. They "
+        "have not been established as calibrated probabilities and are not for clinical use."
     )
 
-if st.button("Run both models", type="primary"):
     missing_models = [
-        path for path in (BASELINE_MODEL_PATH, RESNET_MODEL_PATH) if not path.is_file()
+        path.name for path in (BASELINE_MODEL_PATH, RESNET_MODEL_PATH) if not path.is_file()
     ]
     if missing_models:
-        missing_paths = "\n".join(f"- {path}" for path in missing_models)
-        st.error(
-            "Cannot compare models because these classifier artifacts are missing:\n"
-            f"{missing_paths}"
+        files = ", ".join(f"`models/{name}`" for name in missing_models)
+        st.warning(
+            f"Missing fitted classifier files: {files}. Restore the saved files to run "
+            "inference. You can still preview patches and use the results tabs."
         )
-    else:
-        import torch
 
-        with st.spinner("Loading models and extracting tile features..."):
-            tile_images = []
-            tissue_flags = []
-            for uploaded_file in valid_files:
-                with Image.open(BytesIO(uploaded_file.getvalue())) as image:
-                    rgb_image = image.convert("RGB")
-                    tile_images.append(rgb_image)
-                    tissue_flags.append(
-                        (np.asarray(rgb_image, dtype=np.float32) / 255.0).mean()
-                        <= 0.90
-                    )
+    uploaded_files = st.file_uploader(
+        "Upload patches from one slide",
+        type=["jpg", "jpeg", "png"], accept_multiple_files=True, key="slide_patches",
+    )
+    # Keep scores on ordinary reruns, but never show them for a different upload.
+    upload_key = tuple(
+        (file.name, sha256(file.getbuffer()).hexdigest()) for file in uploaded_files
+    )
+    if st.session_state.get("patch_upload_key") != upload_key:
+        st.session_state["patch_upload_key"] = upload_key
+        st.session_state["patch_preview_page"] = 0
+        st.session_state.pop("patch_run", None)
+    if not uploaded_files:
+        st.info("Upload one or more patches to get started.")
+        return
 
-            tissue_mask = torch.tensor(tissue_flags, dtype=torch.bool)
-            if not tissue_mask.any():
-                st.warning(
-                    "No tissue tiles were detected; both models will use all tiles."
+    valid_files, invalid_names = [], []
+    for file in uploaded_files:
+        try:
+            decode_patch(file)
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+            invalid_names.append(file.name)
+        else:
+            valid_files.append(file)
+
+    if invalid_names:
+        st.warning(f"Excluded {len(invalid_names)} unreadable image(s): {', '.join(invalid_names)}")
+    if not valid_files:
+        st.error("No valid patches were uploaded.")
+        return
+
+    st.write(f"**Valid patches: {len(valid_files)}**")
+    st.caption("Images are processed in memory; the app does not save them to disk.")
+    if len(valid_files) == 1:
+        st.warning(
+            "Only one valid patch was uploaded. This is an exploratory patch score: "
+            "the models were evaluated using pooled slide features."
+        )
+    render_patch_previews(valid_files)
+
+    if st.button("Run both models", type="primary", disabled=bool(missing_models)):
+        with st.spinner("Loading models and extracting patch features…"):
+            try:
+                st.session_state["patch_run"] = score_uploaded_slide(valid_files)
+            except Exception:
+                LOGGER.exception("Could not score the uploaded slide patches")
+                st.error(
+                    "Could not score these patches. Check that the fitted classifiers are "
+                    "compatible and that the pretrained weights are cached or accessible "
+                    "from Hugging Face."
                 )
-                tissue_mask = torch.ones_like(tissue_mask)
 
-            baseline_encoder, baseline_transform, baseline_device = load_uni2_encoder()
-            baseline_classifier = load_classifier(str(BASELINE_MODEL_PATH))
-            baseline_probability = predict_slide_probability(
-                tile_images,
-                tissue_mask,
-                baseline_encoder,
-                baseline_transform,
-                baseline_device,
-                baseline_classifier,
-            )
+    if "patch_run" in st.session_state:
+        scores, used_all_patches = st.session_state["patch_run"]
+        st.subheader("Model score for death before 24 months")
+        if used_all_patches:
+            st.warning("No patches met the tissue threshold, so both models used all valid patches.")
+        for column, (encoder, score) in zip(st.columns(2), scores.items()):
+            column.metric(f"{encoder} + logistic regression", f"{score:.1%}")
 
-            resnet_encoder, resnet_transform, resnet_device = load_resnet_encoder()
-            resnet_classifier = load_classifier(str(RESNET_MODEL_PATH))
-            resnet_probability = predict_slide_probability(
-                tile_images,
-                tissue_mask,
-                resnet_encoder,
-                resnet_transform,
-                resnet_device,
-                resnet_classifier,
-            )
 
-            # Model 3 integration:
-            # 1. Add its artifact path and cached model/encoder loader above.
-            # 2. Match its training-time preprocessing and feature-pooling recipe.
-            # 3. Compute its output here; use predict_slide_probability only if its
-            #    training expects mean-pooled tile embeddings like Models 1 and 2.
+st.set_page_config(page_title="CS4190 Results Dashboard", layout="wide")
+st.title("CS4190 Results Dashboard")
+st.caption("Lung adenocarcinoma pathology · Death before 24 months")
 
-        result_columns = st.columns(2) # change this to 3 once model3 inference is ready.
-        result_columns[0].metric(
-            "UNI2-h baseline: P(risk_2yr = 1)",
-            f"{baseline_probability:.1%}",
-        )
-        result_columns[1].metric(
-            "ResNet50 model: P(risk_2yr = 1)",
-            f"{resnet_probability:.1%}",
-        )
-        # Model 3 placeholder: add a third metric/column after its inference is ready.
-        # result_columns[2].metric(
-        #             "Model 3: P(risk_2yr = 1)",
-        #             f"{model38as_probability:.1%}",
-        #         )
-        st.caption(
-            "Demo prediction only; not for clinical use." 
-        )
+# Keep the uploader rendered in the same tab on every rerun so its state survives navigation.
+for tab, render in zip(
+    st.tabs(["Overview", "Supervised comparison", "Exploratory clustering", "Try the models"]),
+    (render_overview, render_supervised_comparison, render_exploratory_clustering, render_try_models),
+):
+    with tab:
+        render()

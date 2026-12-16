@@ -60,6 +60,14 @@ streamlit run app.py
 ```
 Then open http://localhost:8501 in your browser.
 
+The dashboard has four tabs: **Overview**, **Supervised comparison**,
+**Exploratory clustering**, and **Try the models**. The comparison and clustering
+tabs use the saved CSV exports in `results/`. The upload tab accepts patches
+from one slide and uses `models/risk2yr_pipeline.joblib`,
+`models/model2_resnet_logreg.joblib`, and their matching pretrained encoders.
+The CSVs and fitted classifiers are not tracked in Git. On a fresh clone,
+restore the existing artifacts to enable the corresponding views.
+
 ### Use Jupyter notebooks
 Create or open a `.ipynb` file in `notebooks/` and select the **Python (CS4190)** or `.venv` kernel in the top-right corner of VS Code.
 
