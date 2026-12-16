@@ -8,12 +8,17 @@ import streamlit as st
 from pathlib import Path
 import joblib
 
-MODEL_PATH = Path(__file__).resolve().parent / "models" / "risk2yr_pipeline.joblib"
+PROJECT_ROOT = Path(__file__).resolve().parent
+BASELINE_MODEL_PATH = PROJECT_ROOT / "models" / "risk2yr_pipeline.joblib"
+RESNET_MODEL_PATH = PROJECT_ROOT / "models" / "model2_resnet_logreg.joblib"
+# Model 3 placeholder: set this to the artifact filename once the model is saved.
+# MODEL3_MODEL_PATH = PROJECT_ROOT / "models" / "model3_pipeline.joblib"
 
-# Cache the fitted classifier so Streamlit reruns don't reload the artifact.
+
+# Cache fitted classifiers so Streamlit reruns don't reload their artifacts.
 @st.cache_resource
-def load_classifier():
-    return joblib.load(MODEL_PATH)
+def load_classifier(model_path: str):
+    return joblib.load(model_path)
 
 
 # Cache UNI2-h and reuse the feature-extraction notebook's model settings.
@@ -56,13 +61,52 @@ def load_uni2_encoder():
     return encoder, transform, device
 
 
+# Model 2 uses ImageNet ResNet50 features, so it needs its own encoder/transform.
+@st.cache_resource
+def load_resnet_encoder():
+    import torch
+    import timm
+    from timm.data import resolve_data_config
+    from timm.data.transforms_factory import create_transform
+
+    encoder = timm.create_model(
+        "hf-hub:timm/resnet50.a1_in1k",
+        pretrained=True,
+        num_classes=0,
+    )
+    transform = create_transform(
+        **resolve_data_config(encoder.pretrained_cfg, model=encoder)
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    encoder.requires_grad_(False).eval().to(device)
+    return encoder, transform, device
+
+
+def predict_slide_probability(tile_images, tissue_mask, encoder, transform, device, classifier):
+    import torch
+
+    tile_features = []
+    batch_size = 32
+    for start in range(0, len(tile_images), batch_size):
+        batch_images = tile_images[start : start + batch_size]
+        batch = torch.stack([transform(image) for image in batch_images]).to(device)
+        with torch.inference_mode():
+            tile_features.append(encoder(batch).float().cpu())
+
+    all_features = torch.cat(tile_features, dim=0)
+    slide_features = (
+        all_features[tissue_mask].mean(dim=0).numpy().reshape(1, -1)
+    )
+    return classifier.predict_proba(slide_features)[0, 1]
+
+
 st.set_page_config(page_title="CS4190 Final Project")
 st.title("CS4190 Final Project")
-st.caption("Local pathology tile prediction prototype")
+st.caption("Pathology tile model-comparison prototype")
 
 st.write(
-    "Upload image tiles from a single slide to preview them and estimate "
-    "the slide's two-year risk with the trained model."
+    "Upload image tiles from one slide to preview them and compare the "
+    "two-year risk estimates from the UNI2-h baseline and ResNet50 models."
 )
 
 uploaded_files = st.file_uploader(
@@ -159,62 +203,80 @@ for index, uploaded_file in enumerate(page_files):
         width="stretch",
     )
 
-if st.button("Predict slide risk", type="primary"):
-    if not MODEL_PATH.is_file():
+if st.button("Run both models", type="primary"):
+    missing_models = [
+        path for path in (BASELINE_MODEL_PATH, RESNET_MODEL_PATH) if not path.is_file()
+    ]
+    if missing_models:
+        missing_paths = "\n".join(f"- {path}" for path in missing_models)
         st.error(
-            f"Trained classifier not found at {MODEL_PATH}. "
-            "Run model1_baseline.py to train and save it first."
+            "Cannot compare models because these classifier artifacts are missing:\n"
+            f"{missing_paths}"
         )
     else:
         import torch
 
         with st.spinner("Loading models and extracting tile features..."):
-            encoder, transform, device = load_uni2_encoder()
-            classifier = load_classifier()
-
-            batch_size = 32
-            tile_features = []
+            tile_images = []
             tissue_flags = []
-
-            for start in range(0, len(valid_files), batch_size):
-                batch_files = valid_files[start : start + batch_size]
-                batch_tensors = []
-
-                for uploaded_file in batch_files:
-                    with Image.open(BytesIO(uploaded_file.getvalue())) as image:
-                        rgb_image = image.convert("RGB")
-                        is_tissue = (
-                            np.asarray(rgb_image, dtype=np.float32) / 255.0
-                        ).mean() <= 0.90
-                        tissue_flags.append(is_tissue)
-                        batch_tensors.append(transform(rgb_image))
-
-                batch = torch.stack(batch_tensors).to(device)
-                with torch.inference_mode():
-                    tile_features.append(
-                        encoder(batch).float().cpu()
+            for uploaded_file in valid_files:
+                with Image.open(BytesIO(uploaded_file.getvalue())) as image:
+                    rgb_image = image.convert("RGB")
+                    tile_images.append(rgb_image)
+                    tissue_flags.append(
+                        (np.asarray(rgb_image, dtype=np.float32) / 255.0).mean()
+                        <= 0.90
                     )
 
-            all_features = torch.cat(tile_features, dim=0)
             tissue_mask = torch.tensor(tissue_flags, dtype=torch.bool)
             if not tissue_mask.any():
                 st.warning(
-                    "No tissue tiles were detected; averaging features from all tiles."
+                    "No tissue tiles were detected; both models will use all tiles."
                 )
                 tissue_mask = torch.ones_like(tissue_mask)
 
-            slide_features = (
-                all_features[tissue_mask]
-                .mean(dim=0)
-                .numpy()
-                .reshape(1, -1)
+            baseline_encoder, baseline_transform, baseline_device = load_uni2_encoder()
+            baseline_classifier = load_classifier(str(BASELINE_MODEL_PATH))
+            baseline_probability = predict_slide_probability(
+                tile_images,
+                tissue_mask,
+                baseline_encoder,
+                baseline_transform,
+                baseline_device,
+                baseline_classifier,
             )
-            risk_probability = classifier.predict_proba(slide_features)[0, 1]
 
-        st.metric(
-            "Predicted probability of risk_2yr = 1",
-            f"{risk_probability:.1%}",
+            resnet_encoder, resnet_transform, resnet_device = load_resnet_encoder()
+            resnet_classifier = load_classifier(str(RESNET_MODEL_PATH))
+            resnet_probability = predict_slide_probability(
+                tile_images,
+                tissue_mask,
+                resnet_encoder,
+                resnet_transform,
+                resnet_device,
+                resnet_classifier,
+            )
+
+            # Model 3 integration:
+            # 1. Add its artifact path and cached model/encoder loader above.
+            # 2. Match its training-time preprocessing and feature-pooling recipe.
+            # 3. Compute its output here; use predict_slide_probability only if its
+            #    training expects mean-pooled tile embeddings like Models 1 and 2.
+
+        result_columns = st.columns(2) # change this to 3 once model3 inference is ready.
+        result_columns[0].metric(
+            "UNI2-h baseline: P(risk_2yr = 1)",
+            f"{baseline_probability:.1%}",
         )
+        result_columns[1].metric(
+            "ResNet50 model: P(risk_2yr = 1)",
+            f"{resnet_probability:.1%}",
+        )
+        # Model 3 placeholder: add a third metric/column after its inference is ready.
+        # result_columns[2].metric(
+        #             "Model 3: P(risk_2yr = 1)",
+        #             f"{model38as_probability:.1%}",
+        #         )
         st.caption(
-            "Demo prediction only; not for clinical use."
+            "Demo prediction only; not for clinical use." 
         )
